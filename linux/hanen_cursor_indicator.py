@@ -38,9 +38,15 @@ from PyQt5.QtWidgets import (
     QAction,
     QActionGroup,
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
+    QLineEdit,
     QMenu,
+    QPushButton,
     QSystemTrayIcon,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -92,6 +98,13 @@ DEFAULT_FACE_CENTERS: Dict[str, Tuple[float, float]] = {
     POSE_CHEER: (0.505, 0.370),
 }
 
+# Visor centers for the 9-image state pack (images/ko-*, en-*, upper-*)
+STATE9_FACE_CENTERS: Dict[str, Tuple[float, float]] = {
+    POSE_IDLE: (0.460, 0.410),
+    POSE_POINT: (0.310, 0.410),
+    POSE_CHEER: (0.460, 0.410),
+}
+
 LABEL_COLORS: Dict[str, QColor] = {
     LABEL_KO: QColor(24, 128, 91),
     LABEL_EN: QColor(38, 78, 140),
@@ -122,6 +135,16 @@ class Settings:
     style: str = STYLE_MASCOT_9
     show_label: bool = True
     custom_image_dir: str = ""
+    label_ko: str = LABEL_KO
+    label_en: str = LABEL_EN
+    label_upper: str = LABEL_UPPER
+
+    def display_text_for(self, state_key: str) -> str:
+        if state_key == LABEL_KO:
+            return self.label_ko or LABEL_KO
+        if state_key == LABEL_UPPER:
+            return self.label_upper or LABEL_UPPER
+        return self.label_en or LABEL_EN
 
     @classmethod
     def load(cls) -> "Settings":
@@ -359,7 +382,7 @@ class AssetStore:
         if style == STYLE_MASCOT_9:
             pm = self.state_pose.get((label, pose))
             if pm is not None:
-                return pm, False
+                return pm, True
             # Fallback to 3-image shared pack
             pm = self.shared.get(pose) or self.shared.get(POSE_IDLE)
             return pm, True
@@ -369,7 +392,7 @@ class AssetStore:
         return None, False
 
 
-def create_tray_icon(label: str, font_family: str) -> QIcon:
+def create_tray_icon(state_key: str, font_family: str, display_text: Optional[str] = None) -> QIcon:
     """Renders a crisp 64x64 tray badge for the Ubuntu top panel."""
     size = 64
     pm = QPixmap(size, size)
@@ -379,17 +402,18 @@ def create_tray_icon(label: str, font_family: str) -> QIcon:
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setRenderHint(QPainter.TextAntialiasing)
 
-    bg = BADGE_BG_COLORS.get(label, BADGE_BG_COLORS[LABEL_EN])
+    text = display_text or state_key
+    bg = BADGE_BG_COLORS.get(state_key, BADGE_BG_COLORS[LABEL_EN])
     path = QPainterPath()
     path.addRoundedRect(QRectF(4, 4, size - 8, size - 8), 14, 14)
     painter.fillPath(path, bg)
 
     font = QFont(font_family)
     font.setBold(True)
-    font.setPixelSize(34 if label == LABEL_KO else 28)
+    font.setPixelSize(34 if len(text) <= 1 else (28 if len(text) == 2 else 22))
     painter.setFont(font)
     painter.setPen(QColor(255, 255, 255))
-    painter.drawText(QRect(0, 0, size, size), Qt.AlignCenter, label)
+    painter.drawText(QRect(0, 0, size, size), Qt.AlignCenter, text)
     painter.end()
 
     return QIcon(pm)
@@ -507,16 +531,31 @@ class CursorOverlay(QWidget):
         painter.drawPixmap(target, pm)
 
         if draw_face and self.settings.show_label:
-            cx, cy = DEFAULT_FACE_CENTERS.get(self.pose, DEFAULT_FACE_CENTERS[POSE_IDLE])
-            fw = target.width() * 0.38
-            fh = target.height() * 0.26
+            display_text = self.settings.display_text_for(self.label)
+            centers = (
+                STATE9_FACE_CENTERS
+                if self.settings.style == STYLE_MASCOT_9
+                else DEFAULT_FACE_CENTERS
+            )
+            cx, cy = centers.get(self.pose, centers[POSE_IDLE])
+            fw = target.width() * 0.44
+            fh = target.height() * 0.30
             fx = target.left() + target.width() * cx - fw / 2.0
             fy = target.top() + target.height() * cy - fh / 2.0
             fx = max(float(target.left()), min(fx, float(target.right()) - fw))
             fy = max(float(target.top()), min(fy, float(target.bottom()) - fh))
             face_rect = QRectF(fx, fy, fw, fh)
 
-            font_px = max(8, int(round(target.height() * (0.165 if self.label == LABEL_KO else 0.148))))
+            if self.settings.style == STYLE_MASCOT_9:
+                if len(display_text) <= 1:
+                    scale_factor = 0.22
+                elif len(display_text) == 2:
+                    scale_factor = 0.19
+                else:
+                    scale_factor = 0.15
+            else:
+                scale_factor = 0.165 if len(display_text) <= 1 else 0.145
+            font_px = max(8, int(round(target.height() * scale_factor)))
             font = QFont(self.font_family)
             font.setBold(True)
             font.setPixelSize(font_px)
@@ -524,10 +563,10 @@ class CursorOverlay(QWidget):
 
             # Subtle white shadow for legibility on mascot face
             painter.setPen(QColor(255, 255, 255, 145))
-            painter.drawText(face_rect.translated(1.0, 1.0), Qt.AlignCenter, self.label)
+            painter.drawText(face_rect.translated(1.0, 1.0), Qt.AlignCenter, display_text)
 
             painter.setPen(LABEL_COLORS.get(self.label, LABEL_COLORS[LABEL_EN]))
-            painter.drawText(face_rect, Qt.AlignCenter, self.label)
+            painter.drawText(face_rect, Qt.AlignCenter, display_text)
 
     def _draw_text_badge(self, painter: QPainter, pop: float) -> None:
         ratio = self.settings.size_percent / 100.0
@@ -546,12 +585,14 @@ class CursorOverlay(QWidget):
         painter.setPen(QColor(255, 255, 255, 160))
         painter.drawPath(path)
 
+        display_text = self.settings.display_text_for(self.label)
         font = QFont(self.font_family)
         font.setBold(True)
-        font.setPixelSize(max(10, int(round((14 if self.label == LABEL_KO else 13) * ratio * pop))))
+        base_px = 14 if len(display_text) <= 1 else (13 if len(display_text) == 2 else 11)
+        font.setPixelSize(max(9, int(round(base_px * ratio * pop))))
         painter.setFont(font)
         painter.setPen(QColor(255, 255, 255))
-        painter.drawText(rect, Qt.AlignCenter, self.label)
+        painter.drawText(rect, Qt.AlignCenter, display_text)
 
 
 class HanEnUbuntuApp:
@@ -658,6 +699,10 @@ class HanEnUbuntuApp:
         self.show_label_action.toggled.connect(self._on_toggle_show_label)
         menu.addAction(self.show_label_action)
 
+        edit_labels_action = QAction("표시 텍스트 설정 (한 / en / EN)...", menu)
+        edit_labels_action.triggered.connect(self._on_edit_labels)
+        menu.addAction(edit_labels_action)
+
         # Size submenu
         size_menu = menu.addMenu("크기")
         size_group = QActionGroup(menu)
@@ -718,6 +763,47 @@ class HanEnUbuntuApp:
         self.settings.save()
         self.overlay.update()
 
+    def _on_edit_labels(self) -> None:
+        dialog = QDialog()
+        dialog.setWindowTitle("표시 텍스트 설정")
+        dialog.setMinimumWidth(280)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+
+        ko_edit = QLineEdit(self.settings.label_ko)
+        en_edit = QLineEdit(self.settings.label_en)
+        upper_edit = QLineEdit(self.settings.label_upper)
+        for ed in (ko_edit, en_edit, upper_edit):
+            ed.setMaxLength(6)
+
+        form.addRow("한글 입력:", ko_edit)
+        form.addRow("영어 소문자:", en_edit)
+        form.addRow("영어 대문자 (Caps):", upper_edit)
+        layout.addLayout(form)
+
+        reset_btn = QPushButton("기본값 (한 / en / EN)")
+
+        def _reset() -> None:
+            ko_edit.setText(LABEL_KO)
+            en_edit.setText(LABEL_EN)
+            upper_edit.setText(LABEL_UPPER)
+
+        reset_btn.clicked.connect(_reset)
+        layout.addWidget(reset_btn)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec_() == QDialog.Accepted:
+            self.settings.label_ko = ko_edit.text().strip() or LABEL_KO
+            self.settings.label_en = en_edit.text().strip() or LABEL_EN
+            self.settings.label_upper = upper_edit.text().strip() or LABEL_UPPER
+            self.settings.save()
+            self._update_tray_visual(self.last_label or LABEL_EN)
+            self.overlay.update()
+
     def _set_size(self, pct: int) -> None:
         self.settings.size_percent = pct
         self.settings.save()
@@ -768,12 +854,13 @@ class HanEnUbuntuApp:
             pass
 
     def _update_tray_visual(self, label: str) -> None:
-        self.tray.setIcon(create_tray_icon(label, self.font_family))
+        display_text = self.settings.display_text_for(label)
+        self.tray.setIcon(create_tray_icon(label, self.font_family, display_text))
         mode_name = {
-            LABEL_KO: "한글 (한)",
-            LABEL_EN: "영어 소문자 (en)",
-            LABEL_UPPER: "영어 대문자 (EN)",
-        }.get(label, label)
+            LABEL_KO: f"한글 ({display_text})",
+            LABEL_EN: f"영어 소문자 ({display_text})",
+            LABEL_UPPER: f"영어 대문자 ({display_text})",
+        }.get(label, display_text)
         self.tray.setToolTip(f"{APP_NAME} — {mode_name}")
         self.status_action.setText(f"현재 상태: {mode_name}")
 
