@@ -105,8 +105,8 @@ BADGE_BG_COLORS: Dict[str, QColor] = {
 }
 
 BASE_MASCOT_PX = 76
-CURSOR_OFFSET_X = 16
-CURSOR_OFFSET_Y = 18
+CURSOR_OFFSET_X = 4
+CURSOR_OFFSET_Y_CENTER_BIAS = 6
 POINT_DURATION_SEC = 1.0
 ON_CHANGE_DURATION_SEC = 1.6
 IDLE_HIDE_DELAY_SEC = 0.25
@@ -460,18 +460,20 @@ class CursorOverlay(QWidget):
         return 1.0 + 0.10 * math.sin((elapsed / 0.22) * math.pi)
 
     def follow_cursor(self, cursor_pos: QPoint) -> None:
+        # Match Windows CursorImeIndicator: right beside cursor, vertically centered
         x = cursor_pos.x() + CURSOR_OFFSET_X
-        y = cursor_pos.y() + CURSOR_OFFSET_Y
+        y = cursor_pos.y() - (self.height() // 2) + CURSOR_OFFSET_Y_CENTER_BIAS
 
         screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
             if x + self.width() > geo.right():
-                x = cursor_pos.x() - self.width() - 10
+                x = cursor_pos.x() - self.width() - CURSOR_OFFSET_X
             if y + self.height() > geo.bottom():
-                y = cursor_pos.y() - self.height() - 10
+                y = geo.bottom() - self.height()
+            if y < geo.top():
+                y = geo.top()
             x = max(geo.left(), min(x, geo.right() - self.width()))
-            y = max(geo.top(), min(y, geo.bottom() - self.height()))
 
         if self.pos().x() != x or self.pos().y() != y:
             self.move(x, y)
