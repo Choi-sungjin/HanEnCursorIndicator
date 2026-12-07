@@ -19,9 +19,9 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PyQt5.QtGui import (
@@ -38,13 +38,17 @@ from PyQt5.QtWidgets import (
     QAction,
     QActionGroup,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
+    QSlider,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -138,6 +142,7 @@ class Settings:
     label_ko: str = LABEL_KO
     label_en: str = LABEL_EN
     label_upper: str = LABEL_UPPER
+    label_centers: Dict[str, List[float]] = field(default_factory=dict)
 
     def display_text_for(self, state_key: str) -> str:
         if state_key == LABEL_KO:
@@ -145,6 +150,35 @@ class Settings:
         if state_key == LABEL_UPPER:
             return self.label_upper or LABEL_UPPER
         return self.label_en or LABEL_EN
+
+    @staticmethod
+    def _center_key(style: str, state_key: str, pose: str) -> str:
+        return f"{style}:{state_key}:{pose}"
+
+    @staticmethod
+    def default_center(style: str, pose: str) -> Tuple[float, float]:
+        centers = STATE9_FACE_CENTERS if style == STYLE_MASCOT_9 else DEFAULT_FACE_CENTERS
+        return centers.get(pose, centers[POSE_IDLE])
+
+    def get_label_center(self, style: str, state_key: str, pose: str) -> Tuple[float, float]:
+        val = self.label_centers.get(self._center_key(style, state_key, pose))
+        if isinstance(val, (list, tuple)) and len(val) == 2:
+            return (
+                max(0.0, min(1.0, float(val[0]))),
+                max(0.0, min(1.0, float(val[1]))),
+            )
+        return self.default_center(style, pose)
+
+    def set_label_center(
+        self, style: str, state_key: str, pose: str, cx: float, cy: float
+    ) -> None:
+        self.label_centers[self._center_key(style, state_key, pose)] = [
+            round(max(0.0, min(1.0, cx)), 4),
+            round(max(0.0, min(1.0, cy)), 4),
+        ]
+
+    def reset_label_center(self, style: str, state_key: str, pose: str) -> None:
+        self.label_centers.pop(self._center_key(style, state_key, pose), None)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -532,12 +566,9 @@ class CursorOverlay(QWidget):
 
         if draw_face and self.settings.show_label:
             display_text = self.settings.display_text_for(self.label)
-            centers = (
-                STATE9_FACE_CENTERS
-                if self.settings.style == STYLE_MASCOT_9
-                else DEFAULT_FACE_CENTERS
+            cx, cy = self.settings.get_label_center(
+                self.settings.style, self.label, self.pose
             )
-            cx, cy = centers.get(self.pose, centers[POSE_IDLE])
             fw = target.width() * 0.44
             fh = target.height() * 0.30
             fx = target.left() + target.width() * cx - fw / 2.0
@@ -593,6 +624,111 @@ class CursorOverlay(QWidget):
         painter.setFont(font)
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(rect, Qt.AlignCenter, display_text)
+
+
+class FaceCenterPreview(QWidget):
+    """Interactive mascot preview: click or drag to position the face label."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        assets: AssetStore,
+        font_family: str,
+        on_changed,
+    ) -> None:
+        super().__init__()
+        self.settings = settings
+        self.assets = assets
+        self.font_family = font_family
+        self.on_changed = on_changed
+        self.state_key = LABEL_KO
+        self.pose = POSE_IDLE
+        self.cx = 0.5
+        self.cy = 0.4
+        self._dragging = False
+        self.setFixedSize(240, 240)
+        self.setCursor(Qt.CrossCursor)
+
+    def set_preview(self, state_key: str, pose: str, cx: float, cy: float) -> None:
+        self.state_key = state_key
+        self.pose = pose
+        self.cx = max(0.0, min(1.0, cx))
+        self.cy = max(0.0, min(1.0, cy))
+        self.update()
+
+    def _image_rect(self) -> QRect:
+        pad = 16
+        side = min(self.width(), self.height()) - pad * 2
+        return QRect((self.width() - side) // 2, (self.height() - side) // 2, side, side)
+
+    def _update_from_pos(self, pos: QPoint) -> None:
+        rect = self._image_rect()
+        nx = max(0.0, min(1.0, (pos.x() - rect.left()) / max(1.0, float(rect.width()))))
+        ny = max(0.0, min(1.0, (pos.y() - rect.top()) / max(1.0, float(rect.height()))))
+        self.cx = nx
+        self.cy = ny
+        self.update()
+        self.on_changed(nx, ny)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._update_from_pos(event.pos())
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            self._update_from_pos(event.pos())
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = False
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+
+        # Checkerboard-like soft background
+        painter.fillRect(self.rect(), QColor(242, 244, 248))
+        rect = self._image_rect()
+        painter.setPen(QColor(210, 214, 222))
+        painter.drawRect(rect)
+
+        style = self.settings.style if self.settings.style != STYLE_TEXT else STYLE_MASCOT_9
+        pm, _ = self.assets.get_pixmap(style, self.state_key, self.pose)
+        if pm is not None:
+            painter.drawPixmap(rect, pm)
+
+        # Crosshair at label center
+        px = rect.left() + rect.width() * self.cx
+        py = rect.top() + rect.height() * self.cy
+        painter.setPen(QColor(220, 60, 60, 140))
+        painter.drawLine(int(px - 10), int(py), int(px + 10), int(py))
+        painter.drawLine(int(px), int(py - 10), int(px), int(py + 10))
+
+        # Live label text
+        display_text = self.settings.display_text_for(self.state_key)
+        fw = rect.width() * 0.44
+        fh = rect.height() * 0.30
+        fx = max(float(rect.left()), min(px - fw / 2.0, float(rect.right()) - fw))
+        fy = max(float(rect.top()), min(py - fh / 2.0, float(rect.bottom()) - fh))
+        face_rect = QRectF(fx, fy, fw, fh)
+
+        if style == STYLE_MASCOT_9:
+            scale_factor = 0.22 if len(display_text) <= 1 else (0.19 if len(display_text) == 2 else 0.15)
+        else:
+            scale_factor = 0.165 if len(display_text) <= 1 else 0.145
+        font = QFont(self.font_family)
+        font.setBold(True)
+        font.setPixelSize(max(10, int(round(rect.height() * scale_factor))))
+        painter.setFont(font)
+
+        painter.setPen(QColor(255, 255, 255, 160))
+        painter.drawText(face_rect.translated(1.5, 1.5), Qt.AlignCenter, display_text)
+        painter.setPen(LABEL_COLORS.get(self.state_key, LABEL_COLORS[LABEL_EN]))
+        painter.drawText(face_rect, Qt.AlignCenter, display_text)
+        painter.end()
 
 
 class HanEnUbuntuApp:
@@ -703,6 +839,10 @@ class HanEnUbuntuApp:
         edit_labels_action.triggered.connect(self._on_edit_labels)
         menu.addAction(edit_labels_action)
 
+        edit_pos_action = QAction("글자 표시 위치 조정...", menu)
+        edit_pos_action.triggered.connect(self._on_edit_label_position)
+        menu.addAction(edit_pos_action)
+
         # Size submenu
         size_menu = menu.addMenu("크기")
         size_group = QActionGroup(menu)
@@ -802,6 +942,151 @@ class HanEnUbuntuApp:
             self.settings.label_upper = upper_edit.text().strip() or LABEL_UPPER
             self.settings.save()
             self._update_tray_visual(self.last_label or LABEL_EN)
+            self.overlay.update()
+
+    def _on_edit_label_position(self) -> None:
+        style = self.settings.style if self.settings.style != STYLE_TEXT else STYLE_MASCOT_9
+        original_centers = {k: list(v) for k, v in self.settings.label_centers.items()}
+
+        dialog = QDialog()
+        dialog.setWindowTitle("글자 표시 위치 조정")
+        layout = QVBoxLayout(dialog)
+
+        hint = QLabel("미니미 이미지를 클릭하거나 드래그해 글자 위치를 맞추세요.")
+        layout.addWidget(hint)
+
+        selector_row = QHBoxLayout()
+        state_combo = QComboBox()
+        state_items = [
+            (LABEL_KO, f"한글 ({self.settings.label_ko})"),
+            (LABEL_EN, f"영어 소문자 ({self.settings.label_en})"),
+            (LABEL_UPPER, f"영어 대문자 ({self.settings.label_upper})"),
+        ]
+        for key, title in state_items:
+            state_combo.addItem(title, key)
+
+        pose_combo = QComboBox()
+        for key, title in (
+            (POSE_IDLE, "정지 (idle)"),
+            (POSE_POINT, "전환 포인팅 (point)"),
+            (POSE_CHEER, "이동 응원 (cheer)"),
+        ):
+            pose_combo.addItem(title, key)
+
+        selector_row.addWidget(QLabel("상태:"))
+        selector_row.addWidget(state_combo)
+        selector_row.addWidget(QLabel("포즈:"))
+        selector_row.addWidget(pose_combo)
+        layout.addLayout(selector_row)
+
+        x_slider = QSlider(Qt.Horizontal)
+        x_slider.setRange(0, 1000)
+        y_slider = QSlider(Qt.Horizontal)
+        y_slider.setRange(0, 1000)
+        x_val_label = QLabel("50.0%")
+        y_val_label = QLabel("40.0%")
+        syncing = [False]
+
+        def current_keys() -> Tuple[str, str]:
+            return state_combo.currentData(), pose_combo.currentData()
+
+        def on_preview_drag(nx: float, ny: float) -> None:
+            st, ps = current_keys()
+            self.settings.set_label_center(style, st, ps, nx, ny)
+            syncing[0] = True
+            x_slider.setValue(int(round(nx * 1000)))
+            y_slider.setValue(int(round(ny * 1000)))
+            x_val_label.setText(f"{nx * 100:.1f}%")
+            y_val_label.setText(f"{ny * 100:.1f}%")
+            syncing[0] = False
+            self.overlay.update()
+
+        preview = FaceCenterPreview(
+            self.settings, self.assets, self.font_family, on_preview_drag
+        )
+        preview_wrap = QHBoxLayout()
+        preview_wrap.addStretch()
+        preview_wrap.addWidget(preview)
+        preview_wrap.addStretch()
+        layout.addLayout(preview_wrap)
+
+        sliders = QFormLayout()
+        x_row = QHBoxLayout()
+        x_row.addWidget(x_slider)
+        x_row.addWidget(x_val_label)
+        y_row = QHBoxLayout()
+        y_row.addWidget(y_slider)
+        y_row.addWidget(y_val_label)
+        sliders.addRow("가로 (X):", x_row)
+        sliders.addRow("세로 (Y):", y_row)
+        layout.addLayout(sliders)
+
+        def load_current() -> None:
+            st, ps = current_keys()
+            cx, cy = self.settings.get_label_center(style, st, ps)
+            syncing[0] = True
+            x_slider.setValue(int(round(cx * 1000)))
+            y_slider.setValue(int(round(cy * 1000)))
+            x_val_label.setText(f"{cx * 100:.1f}%")
+            y_val_label.setText(f"{cy * 100:.1f}%")
+            syncing[0] = False
+            preview.set_preview(st, ps, cx, cy)
+
+        def on_slider_change() -> None:
+            if syncing[0]:
+                return
+            st, ps = current_keys()
+            nx = x_slider.value() / 1000.0
+            ny = y_slider.value() / 1000.0
+            x_val_label.setText(f"{nx * 100:.1f}%")
+            y_val_label.setText(f"{ny * 100:.1f}%")
+            self.settings.set_label_center(style, st, ps, nx, ny)
+            preview.set_preview(st, ps, nx, ny)
+            self.overlay.update()
+
+        x_slider.valueChanged.connect(lambda _v: on_slider_change())
+        y_slider.valueChanged.connect(lambda _v: on_slider_change())
+        state_combo.currentIndexChanged.connect(lambda _i: load_current())
+        pose_combo.currentIndexChanged.connect(lambda _i: load_current())
+
+        btn_row = QHBoxLayout()
+        apply_all_states = QPushButton("이 포즈를 한/en/EN 모두 적용")
+        reset_btn = QPushButton("기본 위치로 복원")
+
+        def _apply_all_states() -> None:
+            st, ps = current_keys()
+            cx, cy = self.settings.get_label_center(style, st, ps)
+            for key in (LABEL_KO, LABEL_EN, LABEL_UPPER):
+                self.settings.set_label_center(style, key, ps, cx, cy)
+            self.overlay.update()
+
+        def _reset() -> None:
+            st, ps = current_keys()
+            self.settings.reset_label_center(style, st, ps)
+            load_current()
+            self.overlay.update()
+
+        apply_all_states.clicked.connect(_apply_all_states)
+        reset_btn.clicked.connect(_reset)
+        btn_row.addWidget(apply_all_states)
+        btn_row.addWidget(reset_btn)
+        layout.addLayout(btn_row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        # Default to current active IME state
+        idx = state_combo.findData(self.last_label)
+        if idx >= 0:
+            state_combo.setCurrentIndex(idx)
+        load_current()
+
+        if dialog.exec_() == QDialog.Accepted:
+            self.settings.save()
+        else:
+            self.settings.label_centers = original_centers
             self.overlay.update()
 
     def _set_size(self, pct: int) -> None:
