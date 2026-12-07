@@ -189,7 +189,7 @@ class Settings:
                 for key in asdict(obj):
                     if key in data:
                         setattr(obj, key, data[key])
-                obj.size_percent = max(50, min(250, int(obj.size_percent)))
+                obj.size_percent = max(25, min(250, int(obj.size_percent)))
                 if obj.display_mode not in (MODE_ALWAYS, MODE_IDLE, MODE_ON_CHANGE):
                     obj.display_mode = MODE_ALWAYS
                 if obj.style not in (STYLE_MASCOT_3, STYLE_MASCOT_9, STYLE_TEXT):
@@ -484,10 +484,10 @@ class CursorOverlay(QWidget):
     def _canvas_size(self) -> QSize:
         ratio = self.settings.size_percent / 100.0
         if self.settings.style == STYLE_TEXT:
-            w = max(36, int(round(46 * ratio * 1.15)))
-            h = max(26, int(round(32 * ratio * 1.15)))
+            w = max(24, int(round(46 * ratio * 1.15)))
+            h = max(18, int(round(32 * ratio * 1.15)))
             return QSize(w, h)
-        side = max(40, int(round(BASE_MASCOT_PX * ratio * 1.12)))
+        side = max(20, int(round(BASE_MASCOT_PX * ratio * 1.12)))
         return QSize(side, side)
 
     def _resize_for_settings(self) -> None:
@@ -586,7 +586,7 @@ class CursorOverlay(QWidget):
                     scale_factor = 0.15
             else:
                 scale_factor = 0.165 if len(display_text) <= 1 else 0.145
-            font_px = max(8, int(round(target.height() * scale_factor)))
+            font_px = max(6, int(round(target.height() * scale_factor)))
             font = QFont(self.font_family)
             font.setBold(True)
             font.setPixelSize(font_px)
@@ -847,7 +847,7 @@ class HanEnUbuntuApp:
         size_menu = menu.addMenu("크기")
         size_group = QActionGroup(menu)
         size_group.setExclusive(True)
-        for pct in (70, 85, 100, 125, 150, 175, 200):
+        for pct in (30, 40, 50, 60, 70, 85, 100, 125, 150, 175, 200):
             act = QAction(f"{pct}%", menu, checkable=True)
             act.setChecked(self.settings.size_percent == pct)
             act.triggered.connect(lambda _c, p=pct: self._set_size(p))
