@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+"""
+HanEn Cursor Indicator for Ubuntu / Linux (X11 / GNOME + IBus / Fcitx5).
+
+Displays a transparent, click-through mascot (or text badge) next to the mouse
+cursor indicating the current Korean/English input state (`한`, `en`, `EN`),
+with a system tray menu for sizing, display modes, image packs, and autostart.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+from PyQt5.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PyQt5.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+)
+from PyQt5.QtWidgets import (
+    QAction,
+    QActionGroup,
+    QApplication,
+    QFileDialog,
+    QMenu,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+# Optional GI bindings for IBus + GNOME input-sources (standard on Ubuntu)
+try:
+    import gi
+
+    gi.require_version("IBus", "1.0")
+    from gi.repository import Gio, IBus  # type: ignore
+
+    HAS_IBUS = True
+except Exception:
+    HAS_IBUS = False
+    Gio = None
+    IBus = None
+
+
+APP_NAME = "HanEn Cursor Indicator"
+APP_ID = "hanen-cursor-indicator"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_DIR = Path.home() / ".config" / APP_ID
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
+CUSTOM_IMAGES_DIR = CONFIG_DIR / "images"
+AUTOSTART_DIR = Path.home() / ".config" / "autostart"
+AUTOSTART_DESKTOP = AUTOSTART_DIR / f"{APP_ID}.desktop"
+LOCK_PATH = Path.home() / ".cache" / f"{APP_ID}.lock"
+
+LABEL_KO = "한"
+LABEL_EN = "en"
+LABEL_UPPER = "EN"
+
+POSE_IDLE = "idle"
+POSE_POINT = "point"
+POSE_CHEER = "cheer"
+ALL_POSES = (POSE_IDLE, POSE_POINT, POSE_CHEER)
+
+STYLE_MASCOT_3 = "mascot3"
+STYLE_MASCOT_9 = "mascot9"
+STYLE_TEXT = "text"
+
+MODE_ALWAYS = "always"
+MODE_IDLE = "idle"
+MODE_ON_CHANGE = "on_change"
+
+# Exact geometry & color defaults from CursorImeIndicator.cs
+DEFAULT_FACE_CENTERS: Dict[str, Tuple[float, float]] = {
+    POSE_IDLE: (0.500, 0.370),
+    POSE_POINT: (0.543, 0.370),
+    POSE_CHEER: (0.505, 0.370),
+}
+
+LABEL_COLORS: Dict[str, QColor] = {
+    LABEL_KO: QColor(24, 128, 91),
+    LABEL_EN: QColor(38, 78, 140),
+    LABEL_UPPER: QColor(21, 70, 160),
+}
+
+BADGE_BG_COLORS: Dict[str, QColor] = {
+    LABEL_KO: QColor(24, 128, 91, 235),
+    LABEL_EN: QColor(38, 78, 140, 235),
+    LABEL_UPPER: QColor(120, 68, 185, 235),
+}
+
+BASE_MASCOT_PX = 76
+CURSOR_OFFSET_X = 16
+CURSOR_OFFSET_Y = 18
+POINT_DURATION_SEC = 1.0
+ON_CHANGE_DURATION_SEC = 1.6
+IDLE_HIDE_DELAY_SEC = 0.25
+CHEER_HOLD_SEC = 0.22
+MOVE_THRESHOLD_PX = 3
+
+
+@dataclass
+class Settings:
+    enabled: bool = True
+    size_percent: int = 100
+    display_mode: str = MODE_ALWAYS
+    style: str = STYLE_MASCOT_3
+    show_label: bool = True
+    custom_image_dir: str = ""
+
+    @classmethod
+    def load(cls) -> "Settings":
+        try:
+            if SETTINGS_PATH.exists():
+                data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+                obj = cls()
+                for key in asdict(obj):
+                    if key in data:
+                        setattr(obj, key, data[key])
+                obj.size_percent = max(50, min(250, int(obj.size_percent)))
+                if obj.display_mode not in (MODE_ALWAYS, MODE_IDLE, MODE_ON_CHANGE):
+                    obj.display_mode = MODE_ALWAYS
+                if obj.style not in (STYLE_MASCOT_3, STYLE_MASCOT_9, STYLE_TEXT):
+                    obj.style = STYLE_MASCOT_3
+                return obj
+        except Exception:
+            pass
+        return cls()
+
+    def save(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            SETTINGS_PATH.write_text(
+                json.dumps(asdict(self), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+
+class X11CapsLockReader:
+    """Fast, zero-subprocess X11 Caps Lock reader via libX11."""
+
+    def __init__(self) -> None:
+        self._lib = None
+        self._display = None
+        if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            return
+        try:
+            lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+            lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            lib.XOpenDisplay.restype = ctypes.c_void_p
+            lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            lib.XkbGetIndicatorState.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            lib.XkbGetIndicatorState.restype = ctypes.c_int
+
+            display = lib.XOpenDisplay(None)
+            if display:
+                self._lib = lib
+                self._display = display
+        except Exception:
+            self._lib = None
+            self._display = None
+
+    def is_caps_lock_on(self) -> bool:
+        if self._lib and self._display:
+            state = ctypes.c_uint(0)
+            # 0x0100 = XkbUseCoreKbd
+            res = self._lib.XkbGetIndicatorState(
+                self._display, 0x0100, ctypes.byref(state)
+            )
+            if res == 0:
+                return bool(state.value & 1)
+        return False
+
+    def close(self) -> None:
+        if self._lib and self._display:
+            try:
+                self._lib.XCloseDisplay(self._display)
+            except Exception:
+                pass
+            self._display = None
+
+
+class LinuxImeDetector:
+    """
+    Detects Korean vs English (lowercase / Caps Lock uppercase) on Ubuntu/Linux.
+
+    Supports:
+    - GNOME + IBus (including ibus-hangul and xkb:us <-> ibus:hangul switching)
+    - Fcitx5 (via fcitx5-remote fallback when active)
+    """
+
+    def __init__(self) -> None:
+        self._caps = X11CapsLockReader()
+        self._ibus = None
+        self._gsettings = None
+        self._has_fcitx5 = shutil.which("fcitx5-remote") is not None
+        self._use_fcitx5 = False
+        self._last_fcitx_check = 0.0
+        self._last_fcitx_korean = False
+
+        if HAS_IBUS:
+            try:
+                bus = IBus.Bus()
+                if bus.is_connected():
+                    self._ibus = bus
+            except Exception:
+                self._ibus = None
+            try:
+                schema_source = Gio.SettingsSchemaSource.get_default()
+                if schema_source and schema_source.lookup(
+                    "org.gnome.desktop.input-sources", True
+                ):
+                    self._gsettings = Gio.Settings.new(
+                        "org.gnome.desktop.input-sources"
+                    )
+            except Exception:
+                self._gsettings = None
+
+        if self._ibus is None and self._has_fcitx5:
+            self._use_fcitx5 = True
+
+    def _is_korean_ibus(self) -> Optional[bool]:
+        # 1. Check IBus global engine directly (fast, works with GNOME + IBus)
+        if self._ibus is not None:
+            try:
+                if not self._ibus.is_connected():
+                    self._ibus = IBus.Bus()
+                engine = self._ibus.get_global_engine()
+                if engine is not None:
+                    name = (engine.get_name() or "").lower()
+                    if any(k in name for k in ("hangul", "korean", "kr")):
+                        return True
+                    if name.startswith("xkb:") or "eng" in name or name == "us":
+                        return False
+            except Exception:
+                pass
+
+        # 2. Fallback to GNOME mru-sources (first tuple is active source)
+        if self._gsettings is not None:
+            try:
+                mru = self._gsettings.get_value("mru-sources").unpack()
+                if mru:
+                    src_type, src_id = mru[0]
+                    combined = f"{src_type}:{src_id}".lower()
+                    return any(k in combined for k in ("hangul", "korean", "kr"))
+            except Exception:
+                pass
+
+        return None
+
+    def _is_korean_fcitx5(self) -> bool:
+        now = time.monotonic()
+        if now - self._last_fcitx_check < 0.08:
+            return self._last_fcitx_korean
+        self._last_fcitx_check = now
+        try:
+            out = subprocess.check_output(
+                ["fcitx5-remote"], timeout=0.15, stderr=subprocess.DEVNULL
+            )
+            self._last_fcitx_korean = out.strip() == b"2"
+        except Exception:
+            self._last_fcitx_korean = False
+        return self._last_fcitx_korean
+
+    def current_label(self) -> str:
+        is_korean: Optional[bool] = None
+        if not self._use_fcitx5:
+            is_korean = self._is_korean_ibus()
+        if is_korean is None and self._has_fcitx5:
+            is_korean = self._is_korean_fcitx5()
+
+        if is_korean:
+            return LABEL_KO
+        return LABEL_UPPER if self._caps.is_caps_lock_on() else LABEL_EN
+
+    def close(self) -> None:
+        self._caps.close()
+
+
+class AssetStore:
+    """Loads 3-image shared packs and 9-image state packs from repo or custom dir."""
+
+    EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif")
+
+    def __init__(self) -> None:
+        self.shared: Dict[str, QPixmap] = {}
+        self.state_pose: Dict[Tuple[str, str], QPixmap] = {}
+
+    def _find_image(self, directory: Path, stem: str) -> Optional[QPixmap]:
+        for ext in self.EXTS:
+            p = directory / f"{stem}{ext}"
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return pm
+        return None
+
+    def reload(self, custom_dir: str = "") -> None:
+        self.shared.clear()
+        self.state_pose.clear()
+
+        shared_dirs = []
+        state_dirs = []
+        if custom_dir:
+            cpath = Path(custom_dir)
+            if cpath.is_dir():
+                shared_dirs.append(cpath)
+                state_dirs.append(cpath)
+        if CUSTOM_IMAGES_DIR.is_dir():
+            shared_dirs.append(CUSTOM_IMAGES_DIR)
+            state_dirs.append(CUSTOM_IMAGES_DIR)
+
+        shared_dirs.extend([REPO_ROOT / "dist" / "images", REPO_ROOT / "images"])
+        state_dirs.extend([REPO_ROOT / "images", REPO_ROOT / "dist" / "images"])
+
+        for pose in ALL_POSES:
+            for d in shared_dirs:
+                pm = self._find_image(d, pose)
+                if pm is not None:
+                    self.shared[pose] = pm
+                    break
+
+        state_prefixes = {
+            LABEL_KO: "ko",
+            LABEL_EN: "en",
+            LABEL_UPPER: "upper",
+        }
+        for label, prefix in state_prefixes.items():
+            for pose in ALL_POSES:
+                for d in state_dirs:
+                    pm = self._find_image(d, f"{prefix}-{pose}")
+                    if pm is not None:
+                        self.state_pose[(label, pose)] = pm
+                        break
+
+    def get_pixmap(self, style: str, label: str, pose: str) -> Tuple[Optional[QPixmap], bool]:
+        """Returns (pixmap, should_draw_face_label)."""
+        if style == STYLE_MASCOT_9:
+            pm = self.state_pose.get((label, pose))
+            if pm is not None:
+                return pm, False
+            # Fallback to 3-image shared pack
+            pm = self.shared.get(pose) or self.shared.get(POSE_IDLE)
+            return pm, True
+        if style == STYLE_MASCOT_3:
+            pm = self.shared.get(pose) or self.shared.get(POSE_IDLE)
+            return pm, True
+        return None, False
+
+
+def create_tray_icon(label: str, font_family: str) -> QIcon:
+    """Renders a crisp 64x64 tray badge for the Ubuntu top panel."""
+    size = 64
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setRenderHint(QPainter.TextAntialiasing)
+
+    bg = BADGE_BG_COLORS.get(label, BADGE_BG_COLORS[LABEL_EN])
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(4, 4, size - 8, size - 8), 14, 14)
+    painter.fillPath(path, bg)
+
+    font = QFont(font_family)
+    font.setBold(True)
+    font.setPixelSize(34 if label == LABEL_KO else 28)
+    painter.setFont(font)
+    painter.setPen(QColor(255, 255, 255))
+    painter.drawText(QRect(0, 0, size, size), Qt.AlignCenter, label)
+    painter.end()
+
+    return QIcon(pm)
+
+
+class CursorOverlay(QWidget):
+    """Transparent, click-through overlay widget that follows the mouse cursor."""
+
+    def __init__(self, settings: Settings, assets: AssetStore, font_family: str) -> None:
+        super().__init__(None)
+        self.settings = settings
+        self.assets = assets
+        self.font_family = font_family
+
+        self.label: str = LABEL_EN
+        self.pose: str = POSE_IDLE
+        self.pop_start: float = 0.0
+
+        flags = (
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+            | Qt.X11BypassWindowManagerHint
+        )
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+
+        self._resize_for_settings()
+
+    def _canvas_size(self) -> QSize:
+        ratio = self.settings.size_percent / 100.0
+        if self.settings.style == STYLE_TEXT:
+            w = max(36, int(round(46 * ratio * 1.15)))
+            h = max(26, int(round(32 * ratio * 1.15)))
+            return QSize(w, h)
+        side = max(40, int(round(BASE_MASCOT_PX * ratio * 1.12)))
+        return QSize(side, side)
+
+    def _resize_for_settings(self) -> None:
+        self.setFixedSize(self._canvas_size())
+
+    def refresh_layout(self) -> None:
+        self._resize_for_settings()
+        self.update()
+
+    def set_state(self, label: str, pose: str, trigger_pop: bool = False) -> None:
+        changed = (label != self.label) or (pose != self.pose)
+        self.label = label
+        self.pose = pose
+        if trigger_pop:
+            self.pop_start = time.monotonic()
+            changed = True
+        if changed:
+            self.update()
+
+    def _pop_scale(self) -> float:
+        if self.pop_start <= 0.0:
+            return 1.0
+        elapsed = time.monotonic() - self.pop_start
+        if elapsed >= 0.22:
+            self.pop_start = 0.0
+            return 1.0
+        # Gentle pop from 1.0 -> 1.10 -> 1.0
+        return 1.0 + 0.10 * math.sin((elapsed / 0.22) * math.pi)
+
+    def follow_cursor(self, cursor_pos: QPoint) -> None:
+        x = cursor_pos.x() + CURSOR_OFFSET_X
+        y = cursor_pos.y() + CURSOR_OFFSET_Y
+
+        screen = QApplication.screenAt(cursor_pos) or QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            if x + self.width() > geo.right():
+                x = cursor_pos.x() - self.width() - 10
+            if y + self.height() > geo.bottom():
+                y = cursor_pos.y() - self.height() - 10
+            x = max(geo.left(), min(x, geo.right() - self.width()))
+            y = max(geo.top(), min(y, geo.bottom() - self.height()))
+
+        if self.pos().x() != x or self.pos().y() != y:
+            self.move(x, y)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+
+        pop = self._pop_scale()
+        pm, draw_face = self.assets.get_pixmap(self.settings.style, self.label, self.pose)
+
+        if self.settings.style == STYLE_TEXT or pm is None:
+            self._draw_text_badge(painter, pop)
+        else:
+            self._draw_mascot(painter, pm, pop, draw_face)
+
+        painter.end()
+
+    def _draw_mascot(
+        self, painter: QPainter, pm: QPixmap, pop: float, draw_face: bool
+    ) -> None:
+        ratio = self.settings.size_percent / 100.0
+        base_side = BASE_MASCOT_PX * ratio
+        side = max(16, int(round(base_side * pop)))
+        x = (self.width() - side) // 2
+        y = (self.height() - side) // 2
+        target = QRect(x, y, side, side)
+
+        painter.drawPixmap(target, pm)
+
+        if draw_face and self.settings.show_label:
+            cx, cy = DEFAULT_FACE_CENTERS.get(self.pose, DEFAULT_FACE_CENTERS[POSE_IDLE])
+            fw = target.width() * 0.38
+            fh = target.height() * 0.26
+            fx = target.left() + target.width() * cx - fw / 2.0
+            fy = target.top() + target.height() * cy - fh / 2.0
+            fx = max(float(target.left()), min(fx, float(target.right()) - fw))
+            fy = max(float(target.top()), min(fy, float(target.bottom()) - fh))
+            face_rect = QRectF(fx, fy, fw, fh)
+
+            font_px = max(8, int(round(target.height() * (0.165 if self.label == LABEL_KO else 0.148))))
+            font = QFont(self.font_family)
+            font.setBold(True)
+            font.setPixelSize(font_px)
+            painter.setFont(font)
+
+            # Subtle white shadow for legibility on mascot face
+            painter.setPen(QColor(255, 255, 255, 145))
+            painter.drawText(face_rect.translated(1.0, 1.0), Qt.AlignCenter, self.label)
+
+            painter.setPen(LABEL_COLORS.get(self.label, LABEL_COLORS[LABEL_EN]))
+            painter.drawText(face_rect, Qt.AlignCenter, self.label)
+
+    def _draw_text_badge(self, painter: QPainter, pop: float) -> None:
+        ratio = self.settings.size_percent / 100.0
+        bw = max(24, int(round(38 * ratio * pop)))
+        bh = max(18, int(round(26 * ratio * pop)))
+        rx = (self.width() - bw) / 2.0
+        ry = (self.height() - bh) / 2.0
+        rect = QRectF(rx, ry, bw, bh)
+
+        path = QPainterPath()
+        radius = max(5.0, 7.0 * ratio)
+        path.addRoundedRect(rect, radius, radius)
+
+        bg = BADGE_BG_COLORS.get(self.label, BADGE_BG_COLORS[LABEL_EN])
+        painter.fillPath(path, bg)
+        painter.setPen(QColor(255, 255, 255, 160))
+        painter.drawPath(path)
+
+        font = QFont(self.font_family)
+        font.setBold(True)
+        font.setPixelSize(max(10, int(round((14 if self.label == LABEL_KO else 13) * ratio * pop))))
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(rect, Qt.AlignCenter, self.label)
+
+
+class HanEnUbuntuApp:
+    """Main controller wiring IME detection, cursor overlay, and system tray."""
+
+    def __init__(self) -> None:
+        self.settings = Settings.load()
+        self.font_family = self._load_bundled_font()
+        self.assets = AssetStore()
+        self.assets.reload(self.settings.custom_image_dir)
+        self.detector = LinuxImeDetector()
+
+        self.overlay = CursorOverlay(self.settings, self.assets, self.font_family)
+        self.last_label: str = ""
+        self.last_cursor: QPoint = QCursor.pos()
+        self.last_move_time: float = time.monotonic()
+        self.last_change_time: float = 0.0
+        self.menu_open: bool = False
+
+        self.tray = QSystemTrayIcon()
+        self.tray.setToolTip(APP_NAME)
+        self.tray_menu = self._build_menu()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+
+        initial_label = self.detector.current_label()
+        self.last_label = initial_label
+        self.overlay.set_state(initial_label, POSE_IDLE, trigger_pop=False)
+        self._update_tray_visual(initial_label)
+        self.tray.show()
+
+        self.timer = QTimer()
+        self.timer.setInterval(30)  # ~33 FPS smooth cursor tracking
+        self.timer.timeout.connect(self._tick)
+        self.timer.start()
+
+    def _load_bundled_font(self) -> str:
+        font_path = REPO_ROOT / "fonts" / "NanumGothic-Regular.ttf"
+        if font_path.is_file():
+            fid = QFontDatabase.addApplicationFont(str(font_path))
+            if fid != -1:
+                families = QFontDatabase.applicationFontFamilies(fid)
+                if families:
+                    return families[0]
+        return "Noto Sans CJK KR"
+
+    def _build_menu(self) -> QMenu:
+        menu = QMenu()
+        menu.aboutToShow.connect(self._on_menu_show)
+        menu.aboutToHide.connect(self._on_menu_hide)
+
+        self.status_action = QAction("현재 상태: -", menu)
+        self.status_action.setEnabled(False)
+        menu.addAction(self.status_action)
+        menu.addSeparator()
+
+        self.enabled_action = QAction("커서 표시 켜기", menu, checkable=True)
+        self.enabled_action.setChecked(self.settings.enabled)
+        self.enabled_action.toggled.connect(self._on_toggle_enabled)
+        menu.addAction(self.enabled_action)
+
+        # Display mode submenu
+        mode_menu = menu.addMenu("표시 모드")
+        mode_group = QActionGroup(menu)
+        mode_group.setExclusive(True)
+        for key, title in (
+            (MODE_ALWAYS, "항상 따라다니기"),
+            (MODE_IDLE, "멈췄을 때만 표시"),
+            (MODE_ON_CHANGE, "전환할 때만 잠시 표시"),
+        ):
+            act = QAction(title, menu, checkable=True)
+            act.setChecked(self.settings.display_mode == key)
+            act.triggered.connect(lambda _c, k=key: self._set_display_mode(k))
+            mode_group.addAction(act)
+            mode_menu.addAction(act)
+
+        # Style submenu
+        style_menu = menu.addMenu("표시 스타일")
+        style_group = QActionGroup(menu)
+        style_group.setExclusive(True)
+        for key, title in (
+            (STYLE_MASCOT_3, "미니미 (3장 공용 + 얼굴 글자)"),
+            (STYLE_MASCOT_9, "미니미 (9장 상태별 이미지)"),
+            (STYLE_TEXT, "텍스트 배지"),
+        ):
+            act = QAction(title, menu, checkable=True)
+            act.setChecked(self.settings.style == key)
+            act.triggered.connect(lambda _c, k=key: self._set_style(k))
+            style_group.addAction(act)
+            style_menu.addAction(act)
+
+        self.show_label_action = QAction("미니미 얼굴 글자 표시", menu, checkable=True)
+        self.show_label_action.setChecked(self.settings.show_label)
+        self.show_label_action.toggled.connect(self._on_toggle_show_label)
+        menu.addAction(self.show_label_action)
+
+        # Size submenu
+        size_menu = menu.addMenu("크기")
+        size_group = QActionGroup(menu)
+        size_group.setExclusive(True)
+        for pct in (70, 85, 100, 125, 150, 175, 200):
+            act = QAction(f"{pct}%", menu, checkable=True)
+            act.setChecked(self.settings.size_percent == pct)
+            act.triggered.connect(lambda _c, p=pct: self._set_size(p))
+            size_group.addAction(act)
+            size_menu.addAction(act)
+
+        menu.addSeparator()
+
+        pick_dir_action = QAction("커스텀 이미지 폴더 선택...", menu)
+        pick_dir_action.triggered.connect(self._on_pick_image_dir)
+        menu.addAction(pick_dir_action)
+
+        reset_dir_action = QAction("기본 미니미 이미지로 복원", menu)
+        reset_dir_action.triggered.connect(self._on_reset_image_dir)
+        menu.addAction(reset_dir_action)
+
+        menu.addSeparator()
+
+        self.autostart_action = QAction("로그인 시 자동 실행", menu, checkable=True)
+        self.autostart_action.setChecked(AUTOSTART_DESKTOP.exists())
+        self.autostart_action.toggled.connect(self._on_toggle_autostart)
+        menu.addAction(self.autostart_action)
+
+        menu.addSeparator()
+
+        quit_action = QAction("종료", menu)
+        quit_action.triggered.connect(self.quit)
+        menu.addAction(quit_action)
+
+        return menu
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.enabled_action.setChecked(not self.settings.enabled)
+
+    def _on_menu_show(self) -> None:
+        self.menu_open = True
+        self.overlay.hide()
+
+    def _on_menu_hide(self) -> None:
+        self.menu_open = False
+
+    def _on_toggle_enabled(self, checked: bool) -> None:
+        self.settings.enabled = checked
+        self.settings.save()
+        if not checked:
+            self.overlay.hide()
+
+    def _set_display_mode(self, mode: str) -> None:
+        self.settings.display_mode = mode
+        self.settings.save()
+
+    def _set_style(self, style: str) -> None:
+        self.settings.style = style
+        self.settings.save()
+        self.overlay.refresh_layout()
+
+    def _on_toggle_show_label(self, checked: bool) -> None:
+        self.settings.show_label = checked
+        self.settings.save()
+        self.overlay.update()
+
+    def _set_size(self, pct: int) -> None:
+        self.settings.size_percent = pct
+        self.settings.save()
+        self.overlay.refresh_layout()
+
+    def _on_pick_image_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            None, "미니미 이미지 폴더 선택", str(REPO_ROOT / "list" / "packs")
+        )
+        if chosen:
+            self.settings.custom_image_dir = chosen
+            self.settings.save()
+            self.assets.reload(chosen)
+            self.overlay.update()
+
+    def _on_reset_image_dir(self) -> None:
+        self.settings.custom_image_dir = ""
+        self.settings.save()
+        self.assets.reload("")
+        self.overlay.update()
+
+    def _on_toggle_autostart(self, checked: bool) -> None:
+        try:
+            if checked:
+                AUTOSTART_DIR.mkdir(parents=True, exist_ok=True)
+                run_sh = REPO_ROOT / "linux" / "run.sh"
+                entry = (
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    f"Name={APP_NAME}\n"
+                    "Comment=Korean/English cursor indicator for Ubuntu\n"
+                    f"Exec={run_sh}\n"
+                    "Terminal=false\n"
+                    "X-GNOME-Autostart-enabled=true\n"
+                )
+                AUTOSTART_DESKTOP.write_text(entry, encoding="utf-8")
+            else:
+                if AUTOSTART_DESKTOP.exists():
+                    AUTOSTART_DESKTOP.unlink()
+        except Exception:
+            pass
+
+    def _update_tray_visual(self, label: str) -> None:
+        self.tray.setIcon(create_tray_icon(label, self.font_family))
+        mode_name = {
+            LABEL_KO: "한글 (한)",
+            LABEL_EN: "영어 소문자 (en)",
+            LABEL_UPPER: "영어 대문자 (EN)",
+        }.get(label, label)
+        self.tray.setToolTip(f"{APP_NAME} — {mode_name}")
+        self.status_action.setText(f"현재 상태: {mode_name}")
+
+    def _should_show(self, now: float) -> bool:
+        if not self.settings.enabled or self.menu_open:
+            return False
+        if self.settings.display_mode == MODE_ALWAYS:
+            return True
+        if self.settings.display_mode == MODE_IDLE:
+            return (now - self.last_move_time) >= IDLE_HIDE_DELAY_SEC
+        if self.settings.display_mode == MODE_ON_CHANGE:
+            return (now - self.last_change_time) < ON_CHANGE_DURATION_SEC
+        return True
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        cursor = QCursor.pos()
+        dx = cursor.x() - self.last_cursor.x()
+        dy = cursor.y() - self.last_cursor.y()
+        moved = (dx * dx + dy * dy) >= (MOVE_THRESHOLD_PX * MOVE_THRESHOLD_PX)
+        if moved:
+            self.last_cursor = cursor
+            self.last_move_time = now
+
+        label = self.detector.current_label()
+        changed = label != self.last_label
+        if changed:
+            self.last_label = label
+            self.last_change_time = now
+            self._update_tray_visual(label)
+
+        # Pose priority: Point (1s after mode change) > Cheer (moving) > Idle
+        if (now - self.last_change_time) < POINT_DURATION_SEC:
+            pose = POSE_POINT
+        elif (now - self.last_move_time) < CHEER_HOLD_SEC:
+            pose = POSE_CHEER
+        else:
+            pose = POSE_IDLE
+
+        self.overlay.set_state(label, pose, trigger_pop=changed)
+        if self.overlay.pop_start > 0.0:
+            self.overlay.update()
+
+        if self._should_show(now):
+            self.overlay.follow_cursor(cursor)
+            if not self.overlay.isVisible():
+                self.overlay.show()
+                self.overlay.raise_()
+        else:
+            if self.overlay.isVisible():
+                self.overlay.hide()
+
+    def quit(self) -> None:
+        self.timer.stop()
+        self.overlay.hide()
+        self.tray.hide()
+        self.detector.close()
+        QApplication.quit()
+
+
+def acquire_single_instance_lock():
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(LOCK_PATH, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fp.write(str(os.getpid()))
+        fp.flush()
+        return fp
+    except BlockingIOError:
+        fp.close()
+        return None
+
+
+def main() -> int:
+    lock_fp = acquire_single_instance_lock()
+    if lock_fp is None:
+        print(f"{APP_NAME} is already running.", file=sys.stderr)
+        return 0
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setQuitOnLastWindowClosed(False)
+
+    controller = HanEnUbuntuApp()
+    try:
+        return app.exec_()
+    finally:
+        controller.detector.close()
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

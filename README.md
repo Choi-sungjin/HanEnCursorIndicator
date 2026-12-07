@@ -67,6 +67,29 @@ The local build output is `CursorImeIndicator.exe`. Package that file privately 
 - No separate installer required
 - Built with the .NET Framework compiler included on Windows
 
+## Ubuntu / Linux Support
+
+Ubuntu 데스크톱(X11 / GNOME + IBus 또는 Fcitx5)용 커서 표시기를 `linux/` 폴더에 제공합니다.
+
+- **기능:** 마우스 커서 옆 미니미(3장 공용 / 9장 상태별) 또는 텍스트 배지로 `한` / `en` / `EN` 실시간 표시, 3포즈(정지·전환 포인팅·이동 응원) 애니메이션, 시스템 트레이 메뉴(크기·표시 모드·커스텀 이미지·자동 실행)
+- **필수 패키지:**
+
+```bash
+sudo apt update && sudo apt install -y python3-pyqt5 python3-ibus-1.0
+```
+
+- **바로 실행:**
+
+```bash
+./linux/run.sh
+```
+
+- **앱 메뉴 및 로그인 자동 실행 등록:**
+
+```bash
+./linux/install.sh
+```
+
 ## Included Mascot Images
 
 The default image pack uses three shared pose files:
