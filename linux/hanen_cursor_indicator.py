@@ -411,9 +411,9 @@ class CursorOverlay(QWidget):
         flags = (
             Qt.FramelessWindowHint
             | Qt.WindowStaysOnTopHint
-            | Qt.Tool
             | Qt.WindowTransparentForInput
             | Qt.X11BypassWindowManagerHint
+            | Qt.WindowDoesNotAcceptFocus
         )
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -567,7 +567,6 @@ class HanEnUbuntuApp:
         self.last_cursor: QPoint = QCursor.pos()
         self.last_move_time: float = time.monotonic()
         self.last_change_time: float = 0.0
-        self.menu_open: bool = False
 
         self.tray = QSystemTrayIcon()
         self.tray.setToolTip(APP_NAME)
@@ -598,8 +597,6 @@ class HanEnUbuntuApp:
 
     def _build_menu(self) -> QMenu:
         menu = QMenu()
-        menu.aboutToShow.connect(self._on_menu_show)
-        menu.aboutToHide.connect(self._on_menu_hide)
 
         self.status_action = QAction("현재 상태: -", menu)
         self.status_action.setEnabled(False)
@@ -686,13 +683,6 @@ class HanEnUbuntuApp:
         if reason == QSystemTrayIcon.DoubleClick:
             self.enabled_action.setChecked(not self.settings.enabled)
 
-    def _on_menu_show(self) -> None:
-        self.menu_open = True
-        self.overlay.hide()
-
-    def _on_menu_hide(self) -> None:
-        self.menu_open = False
-
     def _on_toggle_enabled(self, checked: bool) -> None:
         self.settings.enabled = checked
         self.settings.save()
@@ -766,7 +756,7 @@ class HanEnUbuntuApp:
         self.status_action.setText(f"현재 상태: {mode_name}")
 
     def _should_show(self, now: float) -> bool:
-        if not self.settings.enabled or self.menu_open:
+        if not self.settings.enabled:
             return False
         if self.settings.display_mode == MODE_ALWAYS:
             return True
