@@ -119,7 +119,7 @@ class Settings:
     enabled: bool = True
     size_percent: int = 100
     display_mode: str = MODE_ALWAYS
-    style: str = STYLE_MASCOT_3
+    style: str = STYLE_MASCOT_9
     show_label: bool = True
     custom_image_dir: str = ""
 
@@ -136,7 +136,7 @@ class Settings:
                 if obj.display_mode not in (MODE_ALWAYS, MODE_IDLE, MODE_ON_CHANGE):
                     obj.display_mode = MODE_ALWAYS
                 if obj.style not in (STYLE_MASCOT_3, STYLE_MASCOT_9, STYLE_TEXT):
-                    obj.style = STYLE_MASCOT_3
+                    obj.style = STYLE_MASCOT_9
                 return obj
         except Exception:
             pass
@@ -630,8 +630,8 @@ class HanEnUbuntuApp:
         style_group = QActionGroup(menu)
         style_group.setExclusive(True)
         for key, title in (
-            (STYLE_MASCOT_3, "미니미 (3장 공용 + 얼굴 글자)"),
-            (STYLE_MASCOT_9, "미니미 (9장 상태별 이미지)"),
+            (STYLE_MASCOT_9, "미니미 9종 (상태별 이미지)"),
+            (STYLE_MASCOT_3, "미니미 3종 (데모 공용 + 얼굴 글자)"),
             (STYLE_TEXT, "텍스트 배지"),
         ):
             act = QAction(title, menu, checkable=True)
@@ -639,6 +639,19 @@ class HanEnUbuntuApp:
             act.triggered.connect(lambda _c, k=key: self._set_style(k))
             style_group.addAction(act)
             style_menu.addAction(act)
+
+        # Built-in character packs from list/packs/
+        packs_root = REPO_ROOT / "list" / "packs"
+        if packs_root.is_dir():
+            pack_dirs = sorted([p for p in packs_root.iterdir() if p.is_dir()])
+            if pack_dirs:
+                pack_menu = menu.addMenu("캐릭터 팩 (list/packs)")
+                for pdir in pack_dirs:
+                    act = QAction(pdir.name, menu)
+                    act.triggered.connect(
+                        lambda _c, d=str(pdir): self._select_pack_dir(d)
+                    )
+                    pack_menu.addAction(act)
 
         self.show_label_action = QAction("미니미 얼굴 글자 표시", menu, checkable=True)
         self.show_label_action.setChecked(self.settings.show_label)
@@ -708,6 +721,13 @@ class HanEnUbuntuApp:
     def _set_size(self, pct: int) -> None:
         self.settings.size_percent = pct
         self.settings.save()
+        self.overlay.refresh_layout()
+
+    def _select_pack_dir(self, path: str) -> None:
+        self.settings.custom_image_dir = path
+        self.settings.style = STYLE_MASCOT_3
+        self.settings.save()
+        self.assets.reload(path)
         self.overlay.refresh_layout()
 
     def _on_pick_image_dir(self) -> None:
